@@ -1,12 +1,12 @@
 // @ts-check
-/** @typedef {import("partykit/server").Room} Room */
-/** @typedef {import("partykit/server").Server} Server */
-/** @typedef {import("partykit/server").Connection} Connection */
-/** @typedef {import("partykit/server").ConnectionContext} ConnectionContext */
+/** @typedef {import("partyserver").Connection} Connection */
+/** @typedef {import("partyserver").ConnectionContext} ConnectionContext */
+
+import { Server, getServerByName } from 'partyserver';
 
 import PhysXInit from '../assets/physx/physx-js-webidl.mjs';
 import physxWasm from '../assets/physx/physx-js-webidl.wasm';
-import { initOrt, createSession, runSession } from './ort-server.js';
+import { initOrt, createSession, runSession, asWebEnvironment } from './ort-server.js';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -1165,14 +1165,15 @@ function runStrikeInference(sessionHLCStrike, sessionLLC, obs, strikeTaskObs, hu
 }
 
 // ---------------------------------------------------------------------------
-// PartyKit Server
+// PartyServer Durable Object
 // ---------------------------------------------------------------------------
 
-/** @implements {Server} */
-class PartyServer {
-  /** @param {Room} room */
-  constructor(room) {
-    this.room = room;
+export class SwordBrawl extends Server {
+  // The tick loop runs on setInterval, so the object must stay in memory.
+  static options = { hibernate: false };
+
+  constructor(ctx, env) {
+    super(ctx, env);
     /** @type {Record<string, PlayerHumanoid>} */
     this.players = {};
     this.globalPlayerCount = 0;
@@ -1207,13 +1208,13 @@ class PartyServer {
     console.log('Server starting...');
 
     // Initialize PhysX
-    this.px = await PhysXInit({
+    this.px = await asWebEnvironment(() => PhysXInit({
       instantiateWasm: (imports, callback) => {
         const instance = new WebAssembly.Instance(physxWasm, imports);
         callback(instance);
         return instance.exports;
       }
-    });
+    }));
 
     const px = this.px;
     const version = px.PHYSICS_VERSION;
@@ -1249,10 +1250,9 @@ class PartyServer {
     console.log('PhysX initialized');
 
     // Load ONNX models via our custom ORT wrapper (bypasses ort npm)
-    // Fetch ONNX model files from our own static file serving
-    const pkHost = this.room.env?.PARTYKIT_HOST || 'swordbrawl.zalo.partykit.dev';
-    const pkProto = pkHost.startsWith('localhost') || pkHost.startsWith('127.') ? 'http' : 'https';
-    const baseUrl = `${pkProto}://${pkHost}`;
+    // Fetch ONNX model files from the Worker's static assets binding
+    const baseUrl = 'https://assets.local';
+    const fetchAsset = (path) => this.env.ASSETS.fetch(new Request(`${baseUrl}${path}`));
 
     try {
       await initOrt();
@@ -1260,11 +1260,11 @@ class PartyServer {
     } catch(e) {
       console.error('ORT init failed:', e);
     }
-    console.log('Fetching ONNX models from:', baseUrl);
+    console.log('Fetching ONNX models from static assets');
 
     let llcBuf;
     try {
-      const llcResp = await fetch(`${baseUrl}/llc_sword_shield.onnx`);
+      const llcResp = await fetchAsset('/llc_sword_shield.onnx');
       llcBuf = await llcResp.arrayBuffer();
       console.log('LLC fetched:', llcBuf.byteLength, 'bytes');
     } catch(e) {
@@ -1307,7 +1307,7 @@ class PartyServer {
     }
 
     try {
-      const hlcResp = await fetch(`${baseUrl}/hlc_steering_v2.onnx`);
+      const hlcResp = await fetchAsset('/hlc_steering_v2.onnx');
       const hlcBuf = await hlcResp.arrayBuffer();
       console.log('HLC fetched:', hlcBuf.byteLength, 'bytes');
       this.sessionHLC = createSession(new Uint8Array(hlcBuf));
@@ -1317,7 +1317,7 @@ class PartyServer {
     }
 
     try {
-      const strikeResp = await fetch(`${baseUrl}/hlc_strike.onnx`);
+      const strikeResp = await fetchAsset('/hlc_strike.onnx');
       const strikeBuf = await strikeResp.arrayBuffer();
       console.log('HLC strike fetched:', strikeBuf.byteLength, 'bytes');
       this.sessionHLCStrike = createSession(new Uint8Array(strikeBuf));
@@ -1454,7 +1454,7 @@ class PartyServer {
       const player = this.players[pid];
       if (player && player.lastActivity && now2 - player.lastActivity > 60000) {
         console.log('Disconnecting inactive player:', pid);
-        for (const conn of this.room.getConnections()) {
+        for (const conn of this.getConnections()) {
           if (conn.id === pid) { conn.close(4000, 'Inactive'); break; }
         }
       }
@@ -1498,7 +1498,7 @@ class PartyServer {
       };
     }
     const msg = JSON.stringify({ type: 'state', players: state });
-    this.room.broadcast(msg);
+    this.broadcast(msg);
   }
 
   onConnect(conn, ctx) {
@@ -1510,7 +1510,7 @@ class PartyServer {
     }
 
     // Clean up stale players from connections that no longer exist
-    const activeIds = new Set([...this.room.getConnections()].map(c => c.id));
+    const activeIds = new Set([...this.getConnections()].map(c => c.id));
     for (const pid in this.players) {
       if (pid === this.CPU_PLAYER_ID) continue;
       if (!activeIds.has(pid)) {
@@ -1540,7 +1540,7 @@ class PartyServer {
     this._broadcastPlayerList();
   }
 
-  async onMessage(message, sender) {
+  async onMessage(sender, message) {
     let data;
     try { data = JSON.parse(/** @type {string} */(message)); } catch(e) { return; }
 
@@ -1570,7 +1570,7 @@ class PartyServer {
     for (const pid in this.players) {
       list[pid] = { name: this.players[pid].name, color: this.players[pid].color };
     }
-    this.room.broadcast(JSON.stringify({ type: 'players', players: list }));
+    this.broadcast(JSON.stringify({ type: 'players', players: list }));
   }
 
   onClose(conn) {
@@ -1584,4 +1584,18 @@ class PartyServer {
   }
 }
 
-export default PartyServer;
+export default {
+  /**
+   * Routes `/party/<room>` to the SwordBrawl Durable Object for that room.
+   * Everything else is served from static assets before reaching the Worker.
+   */
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const match = url.pathname.match(/^\/party\/([^/]+)\/?$/);
+    if (match) {
+      const stub = await getServerByName(env.SwordBrawl, decodeURIComponent(match[1]));
+      return stub.fetch(request);
+    }
+    return new Response('Not found', { status: 404 });
+  },
+};

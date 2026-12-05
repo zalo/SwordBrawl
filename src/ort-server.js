@@ -37,6 +37,27 @@ const DATA_LOCATION_CPU = 1;
 let _module = null;
 
 /**
+ * Calls an Emscripten module factory with the Node-style `process` global
+ * hidden. Current Workers runtimes expose `process.versions.node`, which makes
+ * web-targeted Emscripten builds either refuse to start or take their Node
+ * code path. The environment is detected synchronously when the factory is
+ * called, so `process` is restored before the returned promise settles.
+ * @template T
+ * @param {() => T} factory
+ * @returns {T}
+ */
+export function asWebEnvironment(factory) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'process');
+  if (!desc) return factory();
+  Object.defineProperty(globalThis, 'process', { value: undefined, configurable: true, writable: true });
+  try {
+    return factory();
+  } finally {
+    Object.defineProperty(globalThis, 'process', desc);
+  }
+}
+
+/**
  * Initialize the ONNX Runtime WASM module.
  * Must be called once before any other operations.
  * @returns {Promise<object>} The Emscripten module instance
@@ -45,14 +66,14 @@ export async function initOrt() {
   if (_module) return _module;
 
   // ortWasm is a pre-compiled WebAssembly.Module from static import
-  _module = await ortFactory({
+  _module = await asWebEnvironment(() => ortFactory({
     numThreads: 1,
     instantiateWasm: (imports, callback) => {
       const instance = new WebAssembly.Instance(ortWasm, imports);
       callback(instance);
       return instance.exports;
     },
-  });
+  }));
 
   // Initialize ORT: numThreads=1, loggingLevel=3 (WARNING)
   const rc = _module._OrtInit(1, 3);

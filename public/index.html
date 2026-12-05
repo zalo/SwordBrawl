@@ -152,10 +152,12 @@ import PartySocket from 'partysocket';
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-const isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-const PARTYKIT_HOST = isLocal
-  ? window.location.host   // use whatever port the dev server is on
-  : 'swordbrawl.zalo.partykit.dev';
+// The Worker serves both this page and the game server, so connect back to
+// whatever host served the page. Only the GitHub Pages mirror needs to point
+// at the deployed Worker explicitly.
+const SERVER_HOST = window.location.hostname.endsWith('github.io')
+  ? 'swordbrawl.makeshifted.workers.dev'
+  : window.location.host;
 
 const BODY_COLORS = {
   pelvis: 0x5577aa, torso: 0x5577aa, head: 0xcc8866,
@@ -872,8 +874,8 @@ function mainLoop(timestamp) {
 // Connect
 // ---------------------------------------------------------------------------
 function connect() {
-  const protocol = isLocal ? 'ws' : 'wss';
-  const wsUrl = `${protocol}://${PARTYKIT_HOST}/party/swordbrawl`;
+  const protocol = window.location.protocol === 'http:' ? 'ws' : 'wss';
+  const wsUrl = `${protocol}://${SERVER_HOST}/party/swordbrawl`;
 
   conn = new WebSocket(wsUrl);
   conn.addEventListener('message', handleServerMessage);
